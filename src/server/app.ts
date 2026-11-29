@@ -13,12 +13,15 @@ import { compilerRequest, WorkerUnavailable } from './compiler-client.js';
 import { Accounts, cookieToken, matchesMaster, sessionCookie, type PublicAccount } from './auth.js';
 import { publishingIndex } from './publishing.js';
 import { publishingTemplates } from '../shared/publishing-templates.js';
-import { loadMonetizationConfig, createPaypalOrder, capturePaypalOrder, SubscriptionStore } from './monetization.js';
+import { loadMonetizationConfig, createPaypalOrder, capturePaypalOrder, SubscriptionStore, PendingOrderStore, verifyWebhookSecret } from './monetization.js';
 
 export function createApp(store: ProjectStore, options: { token?: string; compilerUrl?: string } = {}) {
   const app = express();
   const accounts = new Accounts(store.dataRoot);
   const subs = new SubscriptionStore(store.dataRoot);
+  const pendingOrders = new PendingOrderStore(store.dataRoot);
+  const pendingOrderAccount = (orderId: string) => pendingOrders.find(orderId);
+  const consumePendingOrder = (orderId: string) => pendingOrders.consume(orderId);
   const monetization = loadMonetizationConfig();
   const selected = (res: Response): ProjectStore => res.locals.store as ProjectStore || store;
   const identity = async (req: Request): Promise<PublicAccount | null> => {
@@ -78,14 +81,28 @@ export function createApp(store: ProjectStore, options: { token?: string; compil
   app.post('/api/monetization/webhook', async (req, res, next) => {
     try {
       const secret = process.env.PATEX_PAYPAL_WEBHOOK_SECRET || '';
+      // Fail closed. Previously a missing secret meant the check was skipped
+      // entirely, so any unauthenticated POST granting itself PRO access worked.
+      if (!secret) {
+        res.status(503).json({ error: 'Payment webhook is not configured' });
+        return;
+      }
       const header = req.header('paypal-auth-assertion') || '';
-      if (secret && header !== secret) { res.status(401).json({ error: 'Invalid webhook' }); return; }
+      if (!verifyWebhookSecret(header, secret)) { res.status(401).json({ error: 'Invalid webhook' }); return; }
       const body = req.body || {};
       const eventType = body.event_type || body['event_type'];
       const resource = body.resource || {};
       if (eventType !== 'CHECKOUT.ORDER.APPROVED' && eventType !== 'PAYMENT.CAPTURE.COMPLETED') { res.json({ received: true }); return; }
-      const accountId = typeof resource.accountId === 'string' ? resource.accountId : '';
-      if (accountId && resource.status === 'COMPLETED') await subs.grant(accountId, resource.id);
+      // The webhook may only confirm an order that this application actually
+      // created. An arbitrary accountId can no longer be granted PRO access.
+      const orderId = typeof resource.supplementary_data?.related_ids?.order_id === 'string'
+        ? resource.supplementary_data.related_ids.order_id
+        : typeof resource.order_id === 'string' ? resource.order_id : typeof resource.id === 'string' ? resource.id : '';
+      const known = await pendingOrderAccount(orderId);
+      if (!known) { res.status(400).json({ error: 'Unknown or already redeemed order' }); return; }
+      if (resource.status !== 'COMPLETED') { res.json({ received: true }); return; }
+      await subs.grant(known.accountId, orderId);
+      await consumePendingOrder(orderId);
       res.json({ received: true });
     } catch (error) { next(error); }
   });
@@ -126,7 +143,12 @@ export function createApp(store: ProjectStore, options: { token?: string; compil
     try {
       if (!monetization.paypalClientId) { res.status(503).json({ error: 'Payments are not configured yet' }); return; }
       const email = typeof req.body?.email === 'string' && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(req.body.email) ? req.body.email : undefined;
-      res.json(await createPaypalOrder(monetization, email));
+      const created = await createPaypalOrder(monetization, email);
+      // Remember which account created which order so a webhook can only redeem
+      // an order this application actually issued to that account.
+      const user = res.locals.user as PublicAccount;
+      await pendingOrders.record(created.orderId, user.id);
+      res.json(created);
     } catch (error) { next(error); }
   });
   app.post('/api/monetization/paypal/capture', async (req, res, next) => {
